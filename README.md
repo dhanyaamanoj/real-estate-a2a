@@ -74,21 +74,20 @@ real-estate-a2a/
 │
 ├── concierge-agent/
 │   ├── src/main.py              # LangGraph orchestrator + FastAPI
-│   └── Dockerfile
+│   
 │
 ├── customer-onboarding-agent/
 │   ├── src/main.py              # Validation + persistence
-│   └── Dockerfile
+│   
 │
 ├── deal-onboarding-agent/
 │   ├── src/main.py              # Property validation + auto-trigger marketing
-│   └── Dockerfile
+│   
 │
 ├── marketing-intelligence-agent/
 │   ├── src/main.py              # Insight generation + ChromaDB RAG
-│   └── Dockerfile
+│   
 │
-├── docker-compose.yml
 ├── requirements.txt
 ├── test_e2e.py
 └── README.md
@@ -122,32 +121,22 @@ git clone <your-repo-url>
 cd real-estate-a2a
 
 # 2. Set environment variables (optional but recommended for LLM)
-export OPENAI_API_KEY="sk-..."          # or leave blank for mock mode
+export GROQ_API_KEY="gs-..."          # or leave blank for mock mode
 export ANTHROPIC_API_KEY="sk-ant-..."   # optional alternative
 
-# 3. Start all agents
-docker-compose up --build
-
-# 4. Run tests
-python test_e2e.py
-```
-
-### Option B: Local (without Docker)
-
-```bash
-# 1. Install dependencies
+# 3. Install dependencies
 pip install -r requirements.txt
 
-# 2. Set PYTHONPATH to the project root
+# 4. Set PYTHONPATH to the project root
 export PYTHONPATH=$(pwd)
 
-# 3. Start each agent in a separate terminal:
+# 5. Start each agent in a separate terminal:
 cd customer-onboarding-agent/src && python main.py    # port 8001
 cd deal-onboarding-agent/src     && python main.py    # port 8002
 cd marketing-intelligence-agent/src && python main.py # port 8003
 cd concierge-agent/src           && python main.py    # port 8000
 
-# 4. Run tests
+# 6. Run tests
 python test_e2e.py
 ```
 
@@ -157,7 +146,7 @@ python test_e2e.py
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `OPENAI_API_KEY` | *(empty)* | Enables GPT-4o for insights & synthesis |
+| `GROQ_API_KEY` | *(empty)* | Enables llama for insights & synthesis |
 | `ANTHROPIC_API_KEY` | *(empty)* | Alternative LLM (Claude) |
 | `CUSTOMER_AGENT_URL` | `http://localhost:8001` | Customer agent address |
 | `DEAL_AGENT_URL` | `http://localhost:8002` | Deal agent address |
