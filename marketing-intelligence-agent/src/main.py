@@ -11,7 +11,7 @@ import json
 from fastapi import FastAPI
 import uvicorn
 from dotenv import load_dotenv
-load_dotenv()
+load_dotenv(os.path.join(os.path.dirname(__file__), "../../.env"))
 
 from shared.models.schemas import (
     A2ARequest, A2AResponse, AgentCard, AgentCapability,

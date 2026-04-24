@@ -8,22 +8,29 @@ Concierge (Orchestrator) Agent
 """
 
 import sys, os
-# Add project root to path for shared imports
-project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "../.."))
-sys.path.insert(0, project_root)
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "../../"))
+
+from dotenv import load_dotenv
+load_dotenv(os.path.join(os.path.dirname(__file__), "../../.env"))
 
 import json
+import uuid
 import asyncio
 from typing import TypedDict, List, Optional, Dict, Any
 from fastapi import FastAPI
 import uvicorn
-from dotenv import load_dotenv
-load_dotenv()
 
+import httpx
 from langgraph.graph import StateGraph, END
+from langgraph.checkpoint.memory import MemorySaver
 
 from shared.models.schemas import A2ARequest, A2AResponse, AgentCard
-from shared.utils.helpers import get_logger, call_agent, fetch_agent_card
+from shared.utils.helpers import get_logger, call_agent, fetch_agent_card, JsonStore
+
+# ── Checkpointing ─────────────────────────────
+# MemorySaver keeps state in memory (swap with SqliteSaver for disk persistence)
+_checkpointer = MemorySaver()
+_workflow_log = JsonStore("data/workflow_checkpoints.json")
 
 logger = get_logger("concierge-agent")
 
@@ -36,25 +43,30 @@ AGENT_REGISTRY = {
 
 CONCIERGE_ID = "concierge-agent"
 
+# ── LLM Setup (Groq) ────────────────────────────
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
+GROQ_MODEL   = os.getenv("GROQ_MODEL", "llama-3.1-8b-instant")
 
 def llm_synthesize(prompt: str) -> str:
+    """Use Groq llama-3.1-8b-instant to synthesize a response; falls back to a template."""
     if GROQ_API_KEY:
         try:
             from groq import Groq
             client = Groq(api_key=GROQ_API_KEY)
             resp = client.chat.completions.create(
-                model="llama-3.1-8b-instant",
+                model=GROQ_MODEL,
                 messages=[
-                    {"role": "system", "content": "You are a helpful real estate concierge AI."},
+                    {"role": "system", "content": "You are a helpful real estate concierge AI. Be concise and professional."},
                     {"role": "user", "content": prompt},
                 ],
                 max_tokens=600,
+                temperature=0.5,
             )
             return resp.choices[0].message.content
         except Exception as e:
-            logger.warning(f"Groq call failed: {e}")
+            logger.warning(f"Groq error: {e}")
 
+    # ── Template fallback (no API key needed) ──
     return f"[Concierge Summary]\n{prompt[:800]}"
 
 
@@ -117,20 +129,17 @@ async def route_to_agent(state: OrchestratorState) -> OrchestratorState:
         if intent == "onboard_customer":
             url = AGENT_REGISTRY["customer-onboarding-agent"]
             resp = await call_agent(url, "onboard_customer", payload, CONCIERGE_ID)
-            logger.info(f"Customer agent response: {resp}")
             state["agent_response"] = resp
 
         elif intent == "onboard_property":
             url = AGENT_REGISTRY["deal-onboarding-agent"]
             resp = await call_agent(url, "onboard_property", payload, CONCIERGE_ID)
-            logger.info(f"Deal agent response: {resp}")
             state["agent_response"] = resp
 
         elif intent == "query":
             query = payload.get("query", state["user_request"])
             url = AGENT_REGISTRY["marketing-intelligence-agent"]
             resp = await call_agent(url, "query_insights", {"query": query, "top_k": 3}, CONCIERGE_ID)
-            logger.info(f"Marketing agent response: {resp}")
             state["agent_response"] = resp
 
     except Exception as e:
@@ -211,7 +220,7 @@ def build_graph():
     graph.add_edge("retrieve_rag",       "synthesize_response")
     graph.add_edge("synthesize_response", END)
 
-    return graph.compile()
+    return graph.compile(checkpointer=_checkpointer)
 
 
 _compiled_graph = build_graph()
@@ -233,6 +242,19 @@ AGENT_CARD = AgentCard(
 app = FastAPI(title="Concierge Agent", version="1.0.0")
 
 
+@app.on_event("startup")
+async def startup_check():
+    """Check all agents are reachable on startup."""
+    logger.info("Starting up — checking agent connectivity...")
+    async with httpx.AsyncClient(timeout=5.0) as client:
+        for agent_id, url in AGENT_REGISTRY.items():
+            try:
+                r = await client.get(f"{url}/health")
+                logger.info(f"  ✓ {agent_id} is UP at {url}")
+            except Exception:
+                logger.warning(f"  ✗ {agent_id} is UNREACHABLE at {url} — start it before sending requests")
+
+
 @app.get("/.well-known/agent-card")
 async def agent_card():
     return AGENT_CARD.dict()
@@ -242,11 +264,12 @@ async def agent_card():
 async def chat(body: dict):
     """
     Main entry point for user requests.
-    Body: { "message": "...", "payload": {...} }
+    Body: { "message": "...", "payload": {...}, "thread_id": "optional" }
     """
     user_message = body.get("message", "")
-    payload = body.get("payload", {})
-    logger.info(f"User request: {user_message}")
+    payload      = body.get("payload", {})
+    thread_id    = body.get("thread_id", str(uuid.uuid4()))  # each session gets a thread
+    logger.info(f"[thread:{thread_id}] User request: {user_message}")
 
     initial_state: OrchestratorState = {
         "user_request": user_message,
@@ -259,22 +282,27 @@ async def chat(body: dict):
         "error": None,
     }
 
-    final_state = await _compiled_graph.ainvoke(initial_state)
+    # ── LangGraph checkpointing config ──
+    config = {"configurable": {"thread_id": thread_id}}
+    final_state = await _compiled_graph.ainvoke(initial_state, config=config)
 
-    response_data = {
-        "response": final_state["final_response"],
+    # ── Log checkpoint to disk ──
+    _workflow_log.set(thread_id, {
+        "thread_id": thread_id,
         "intent": final_state["intent"],
-        "agent_result": final_state["agent_response"].get("result", {}),
-        "rag_context": final_state["rag_context"],
+        "user_request": user_message,
+        "agents_used": list(final_state["agent_cards"].keys()),
+        "status": "error" if final_state.get("error") else "success",
+    })
+
+    return {
+        "response":          final_state["final_response"],
+        "intent":            final_state["intent"],
+        "agent_result":      final_state["agent_response"].get("result", {}),
+        "rag_context":       final_state["rag_context"],
         "agents_discovered": list(final_state["agent_cards"].keys()),
+        "thread_id":         thread_id,
     }
-
-    # Log the response for debugging in terminal
-    logger.info(f"Response: {response_data['response'][:200]}...")
-    logger.info(f"Agent result: {response_data['agent_result']}")
-    logger.info(f"RAG chunks: {len(response_data['rag_context'])}")
-
-    return response_data
 
 
 @app.post("/a2a/tasks/send")
@@ -302,10 +330,16 @@ async def list_agents():
     return cards
 
 
+@app.get("/checkpoints")
+async def get_checkpoints():
+    """Return workflow checkpoint history — shows all past requests and their outcomes."""
+    return _workflow_log.get_all()
+
+
 @app.get("/health")
 async def health():
     return {"status": "ok", "agent": CONCIERGE_ID}
 
 
 if __name__ == "__main__":
-    uvicorn.run("main:app", host="0.0.0.0", port=8000, reload=False)
+    uvicorn.run("main:app", host="0.0.0.0", port=8000, reload=True)
